@@ -1,0 +1,657 @@
+---
+title: "Leakage-Aware Machine Learning for Detecting Web and Brute-Force Attacks in Enterprise Network Flows"
+subtitle: "COSC819 Capstone A: CIC-IDS2017 and CSE-CIC-IDS2018, Random Forest vs XGBoost vs MLP"
+author: "Aibor Emmanuel Damilola"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    df_print: paged
+params:
+  data_dir: "data"            # where the CSVs are stored / downloaded
+  n_seeds: 5                  # repeated runs for Friedman / Wilcoxon tests
+  benign_train_cap: 150000    # max benign flows used for FITTING (test sets are never resampled)
+  quick: TRUE                # TRUE = small smoke-test run (2 seeds, tiny caps, fewer trees)
+  run_dport_ablation: true    # re-run seed 1 with Destination Port included
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, cache = FALSE,
+                      fig.width = 9, fig.height = 5)
+```
+
+# 1. Purpose, aims and objectives
+
+This document implements the concept note *Leakage-Aware Machine Learning for Detecting Web and
+Brute-Force Attacks in Enterprise Network Flows, with Cross-Dataset Validation*.
+
+**Aim.** Measure how leakage and evaluation design change the apparent performance of machine-learning
+detectors of web and brute-force attacks, and how well they generalise to a second dataset.
+
+| # | Objective | Where it is done |
+|---|-----------|------------------|
+| 1 | Audit CIC-IDS2017 and CSE-CIC-IDS2018: duplicates, missing values, label inconsistencies | Section 4 |
+| 2 | Build a leakage-aware pipeline and a naive baseline on the same data | Sections 5-6 |
+| 3 | Train and tune three classifiers (plus a logistic baseline) with time-ordered validation | Sections 6-7 |
+| 4 | Compare models and pipelines with macro-F1, PR-AUC, recall at a fixed FPR; in-dataset and on CSE-CIC-IDS2018 | Sections 8-9 |
+| 5 | Compare the most influential features across both datasets (permutation importance) | Section 10 |
+
+**Research questions and hypotheses**
+
+* **RQ1 / H1.** H0: RF, XGBoost and MLP have equal macro-F1 (Friedman over seeds, Nemenyi post-hoc).
+* **RQ2 / H2.** H0: macro-F1 is equal under the naive and leakage-aware pipelines; Ha: naive is higher (paired Wilcoxon over models x seeds).
+* **RQ3 / H3.** H0: macro-F1 on CSE-CIC-IDS2018 equals held-out CIC-IDS2017; Ha: it is lower (paired Wilcoxon). Second claim: top-10 permutation-importance features overlap across datasets more than chance (hypergeometric test, Kendall's W).
+
+**Target variable.** `Label`, collapsed to three classes: `benign`, `brute_force` (FTP-Patator, SSH-Patator / FTP- and SSH-BruteForce),
+`web_attack` (Web brute force, XSS, SQL injection). A binary version (benign vs attack) is derived from the model's
+probabilities for PR-AUC and recall@FPR.
+
+# 2. Packages and configuration
+
+```{r packages}
+need <- c("data.table", "ggplot2", "lubridate", "ranger", "xgboost", "nnet", "glmnet", "knitr")
+miss <- need[!vapply(need, requireNamespace, logical(1), quietly = TRUE)]
+if (length(miss)) install.packages(miss, repos = "https://cloud.r-project.org")
+suppressPackageStartupMessages(invisible(lapply(need, library, character.only = TRUE)))
+have_pmcmr <- requireNamespace("PMCMRplus", quietly = TRUE)   # optional: Nemenyi post-hoc
+
+classes <- c("benign", "brute_force", "web_attack")
+nthread <- max(1L, parallel::detectCores() - 1L)
+
+cfg <- list(
+  n_seeds = if (params$quick) 2L else as.integer(params$n_seeds),
+  cap     = if (params$quick) 15000L else as.integer(params$benign_train_cap),
+  ntree   = if (params$quick) 100L else 300L,
+  nrounds = if (params$quick) 60L else 150L,
+  maxit   = if (params$quick) 40L else 100L,
+  nthread = nthread
+)
+models_all <- c("logit", "rf", "xgb", "mlp")        # logit = baseline
+models_cmp <- c("rf", "xgb", "mlp")                 # models compared in H1-H3
+str(cfg)
+```
+
+# 3. Data acquisition
+
+Both datasets are published by the Canadian Institute for Cybersecurity (free for research, please cite
+Sharafaldin et al. 2018 and the CSE-CIC-IDS2018 page). Files used:
+
+* **CIC-IDS2017** (`TrafficLabelling` CSVs, which keep Flow ID, IPs, Source Port and Timestamp, needed for the leakage audit):
+  Tuesday (FTP-Patator, SSH-Patator) and Thursday morning (web brute force, XSS, SQL injection).
+* **CSE-CIC-IDS2018** ("Processed Traffic Data for ML Algorithms"): 14-02 (FTP/SSH brute force),
+  22-02 and 23-02 (web brute force, XSS, SQL injection).
+
+The files are read from the local folders set in the chunk below; edit `base` if you move them.
+
+```{r paths}
+base <- "C:/Users/emmanuel/Downloads"
+
+# CIC-IDS2017: the TrafficLabelling version (has Flow ID, IPs, Timestamp)
+dir17 <- file.path(base, "cic-ids2017-intrusion-detection/GeneratedLabelledFlows/TrafficLabelling")
+f17 <- c(tue = "Tuesday-WorkingHours.pcap_ISCX.csv",
+         thu = "Thursday-WorkingHours-Morning-WebAttacks.pcap_ISCX.csv")
+
+# CSE-CIC-IDS2018: the three TrafficForML files
+find_dir <- function(file, roots) {
+  for (r in roots) {
+    h <- list.files(r, pattern = paste0("^", file, "$"), recursive = TRUE, full.names = TRUE)
+    if (length(h)) return(dirname(h[1]))
+  }
+  NA_character_
+}
+roots <- unique(c(getwd(), base, dirname(getwd())))   # Rmd folder first, then Downloads
+
+# Option A: TrafficForML names
+f18 <- c(wed = "Wednesday-14-02-2018_TrafficForML_CICFlowMeter.csv",
+         thu = "Thursday-22-02-2018_TrafficForML_CICFlowMeter.csv",
+         fri = "Friday-23-02-2018_TrafficForML_CICFlowMeter.csv")
+dir18 <- find_dir(f18[["wed"]], roots)
+
+# Option B fallback: Kaggle-style names
+if (is.na(dir18)) {
+  f18 <- c(wed = "02-14-2018.csv", thu = "02-22-2018.csv", fri = "02-23-2018.csv")
+  dir18 <- find_dir(f18[["wed"]], roots)
+}
+if (is.na(dir18)) stop("2018 files not found under: ", paste(roots, collapse = " | "))
+cat("Using 2018 files from:", dir18, "\n")
+
+missing_files <- c(f17[!file.exists(file.path(dir17, f17))],
+                   f18[!file.exists(file.path(dir18, f18))])
+if (length(missing_files)) stop("Not found:\n  ", paste(missing_files, collapse = "\n  "))
+missing_files <- c(f17[!file.exists(file.path(dir17, f17))],
+                   f18[!file.exists(file.path(dir18, f18))])
+if (length(missing_files)) stop("Not found:\n  ", paste(missing_files, collapse = "\n  "))
+```
+
+```{r read}
+na_str <- c("NaN", "nan", "Infinity", "-Infinity", "inf", "-inf", "")
+
+read17 <- function(path, day) {
+  d <- fread(path, encoding = "Latin-1", na.strings = na_str, showProgress = FALSE)
+  setnames(d, make.unique(trimws(names(d))))
+  d[, day := day]
+  d
+}
+
+read18 <- function(path, day) {
+  d <- fread(path, na.strings = na_str, showProgress = FALSE)
+  setnames(d, trimws(names(d)))
+  d <- d[Label != "Label"]                                   # some files repeat the header row
+  num <- setdiff(names(d), c("Timestamp", "Label"))
+  d[, (num) := lapply(.SD, function(x) suppressWarnings(as.numeric(x))), .SDcols = num]
+  d[, day := day]
+  d
+}
+
+raw17 <- rbindlist(Map(function(f, n) read17(file.path(dir17, f), n), f17, names(f17)), fill = TRUE)
+raw18 <- rbindlist(Map(function(f, n) read18(file.path(dir18, f), n), f18, names(f18)), fill = TRUE)
+cat("CIC-IDS2017 rows:", nrow(raw17), " cols:", ncol(raw17), "\n")
+cat("CSE-CIC-IDS2018 rows:", nrow(raw18), " cols:", ncol(raw18), "\n")
+```
+
+## 3.1 Harmonise names, timestamps and labels
+
+CSE-CIC-IDS2018 uses abbreviated column names. The map below renames them to the CIC-IDS2017 names so only
+features that exist in both datasets, with the same meaning, are used.
+
+```{r harmonise}
+map18 <- c(
+  "Dst Port"="Destination Port", "Tot Fwd Pkts"="Total Fwd Packets", "Tot Bwd Pkts"="Total Backward Packets",
+  "TotLen Fwd Pkts"="Total Length of Fwd Packets", "TotLen Bwd Pkts"="Total Length of Bwd Packets",
+  "Fwd Pkt Len Max"="Fwd Packet Length Max", "Fwd Pkt Len Min"="Fwd Packet Length Min",
+  "Fwd Pkt Len Mean"="Fwd Packet Length Mean", "Fwd Pkt Len Std"="Fwd Packet Length Std",
+  "Bwd Pkt Len Max"="Bwd Packet Length Max", "Bwd Pkt Len Min"="Bwd Packet Length Min",
+  "Bwd Pkt Len Mean"="Bwd Packet Length Mean", "Bwd Pkt Len Std"="Bwd Packet Length Std",
+  "Flow Byts/s"="Flow Bytes/s", "Flow Pkts/s"="Flow Packets/s",
+  "Fwd Header Len"="Fwd Header Length", "Bwd Header Len"="Bwd Header Length",
+  "Fwd Pkts/s"="Fwd Packets/s", "Bwd Pkts/s"="Bwd Packets/s",
+  "Pkt Len Min"="Min Packet Length", "Pkt Len Max"="Max Packet Length",
+  "Pkt Len Mean"="Packet Length Mean", "Pkt Len Std"="Packet Length Std", "Pkt Len Var"="Packet Length Variance",
+  "FIN Flag Cnt"="FIN Flag Count", "SYN Flag Cnt"="SYN Flag Count", "RST Flag Cnt"="RST Flag Count",
+  "PSH Flag Cnt"="PSH Flag Count", "ACK Flag Cnt"="ACK Flag Count", "URG Flag Cnt"="URG Flag Count",
+  "ECE Flag Cnt"="ECE Flag Count", "Pkt Size Avg"="Average Packet Size",
+  "Fwd Seg Size Avg"="Avg Fwd Segment Size", "Bwd Seg Size Avg"="Avg Bwd Segment Size",
+  "Fwd Byts/b Avg"="Fwd Avg Bytes/Bulk", "Fwd Pkts/b Avg"="Fwd Avg Packets/Bulk", "Fwd Blk Rate Avg"="Fwd Avg Bulk Rate",
+  "Bwd Byts/b Avg"="Bwd Avg Bytes/Bulk", "Bwd Pkts/b Avg"="Bwd Avg Packets/Bulk", "Bwd Blk Rate Avg"="Bwd Avg Bulk Rate",
+  "Subflow Fwd Pkts"="Subflow Fwd Packets", "Subflow Fwd Byts"="Subflow Fwd Bytes",
+  "Subflow Bwd Pkts"="Subflow Bwd Packets", "Subflow Bwd Byts"="Subflow Bwd Bytes",
+  "Init Fwd Win Byts"="Init_Win_bytes_forward", "Init Bwd Win Byts"="Init_Win_bytes_backward",
+  "Fwd Act Data Pkts"="act_data_pkt_fwd", "Fwd Seg Size Min"="min_seg_size_forward"
+)
+hit <- names(raw18) %in% names(map18)
+setnames(raw18, names(raw18)[hit], unname(map18[names(raw18)[hit]]))
+
+# label -> 3 classes (anything else, e.g. other attack families, is dropped from scope)
+to_label3 <- function(l) {
+  n <- tolower(trimws(gsub("[^A-Za-z]+", " ", l)))
+  fcase(n == "benign", "benign",
+        grepl("web|xss|sql", n), "web_attack",
+        grepl("patator|ftp|ssh", n), "brute_force",
+        default = NA_character_)
+}
+norm_label <- function(l) tolower(trimws(gsub("[^A-Za-z]+", " ", l)))
+
+# timestamps
+ts17 <- parse_date_time(raw17$Timestamp, orders = c("mdY HMS", "mdY HM"), tz = "UTC", quiet = TRUE)
+fix  <- which(hour(ts17) < 8)                 # CIC-IDS2017 timestamps have no AM/PM; capture ran ~08:00-17:00
+ts17[fix] <- ts17[fix] + 12 * 3600
+raw17[, Timestamp := ts17]
+raw18[, Timestamp := parse_date_time(Timestamp, orders = c("dmY HMS", "dmY HM"), tz = "UTC", quiet = TRUE)]
+
+raw17[, `:=`(labn = norm_label(Label), label3 = to_label3(Label))]
+raw18[, `:=`(labn = norm_label(Label), label3 = to_label3(Label))]
+
+# syntactic names for modelling
+mk <- function(d) { setnames(d, make.names(names(d), unique = TRUE)); d }
+raw17 <- mk(raw17); raw18 <- mk(raw18)
+if ("Fwd.Header.Length.1" %in% names(raw17)) raw17[, Fwd.Header.Length.1 := NULL]  # duplicated column in CIC-IDS2017
+
+print(rbind(cbind(dataset = "2017", raw17[, .N, by = .(Label = labn)]),
+            cbind(dataset = "2018", raw18[, .N, by = .(Label = labn)])))
+```
+
+## 3.2 Feature specification (leakage classification from the concept note)
+
+```{r featspec}
+id_cols      <- c("Flow.ID", "Source.IP", "Destination.IP")          # leaked: identify machines
+leaked_cols  <- c(id_cols, "Timestamp", "Source.Port")               # + timestamp, ephemeral source port
+ablation_col <- "Destination.Port"                                   # leaked-ablation: encodes targeted service
+meta_cols    <- c("Label", "labn", "label3", "day")
+
+num17 <- names(raw17)[vapply(raw17, is.numeric, logical(1))]
+common <- intersect(num17, names(raw18))
+feats_base <- setdiff(common, c(leaked_cols, ablation_col, meta_cols))
+
+# Dataset-origin audit: any benign-flow feature that (almost) perfectly separates 2017 from 2018 is treated as leaked
+set.seed(1)
+b17 <- raw17[label3 == "benign"][sample.int(.N, min(.N, 20000))]
+b18 <- raw18[label3 == "benign"][sample.int(.N, min(.N, 20000))]
+auc_origin <- vapply(feats_base, function(f) {
+  x <- c(b17[[f]], b18[[f]]); y <- c(rep(0, nrow(b17)), rep(1, nrow(b18))); ok <- is.finite(x)
+  x <- x[ok]; y <- y[ok]; n1 <- sum(y == 1); n0 <- sum(y == 0)
+  if (n1 == 0 || n0 == 0) return(0.5)
+  (sum(rank(x)[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+}, numeric(1))
+origin_leaks <- names(auc_origin)[auc_origin > 0.99 | auc_origin < 0.01]
+feats_base <- setdiff(feats_base, origin_leaks)
+
+cat("Features common to both datasets and used:", length(feats_base), "\n")
+cat("Columns excluded as leaked:", paste(c(leaked_cols, ablation_col), collapse = ", "), "(Destination.Port only in ablation)\n")
+cat("Features excluded because they identify the dataset of origin:",
+    if (length(origin_leaks)) paste(origin_leaks, collapse = ", ") else "none", "\n")
+cat("Columns only in one dataset (excluded):\n  2017 only:",
+    paste(setdiff(num17, c(names(raw18), meta_cols)), collapse = ", "), "\n  2018 only:",
+    paste(setdiff(names(raw18)[vapply(raw18, is.numeric, logical(1))], names(raw17)), collapse = ", "), "\n")
+```
+
+# 4. Data audit (Objective 1)
+
+```{r audit}
+audit_one <- function(d, name) {
+  X <- as.matrix(d[, ..feats_base])
+  n_inf <- sum(is.infinite(X))
+  d_in  <- d[, ..feats_base]
+  has_bad <- !complete.cases(d_in) | rowSums(!is.finite(X)) > 0
+  # label inconsistency: identical feature vectors carrying different labels
+  g <- d[!has_bad & !is.na(label3), .(nlab = uniqueN(label3)), by = feats_base]
+  dups <- sum(duplicated(d[!has_bad, c(feats_base, "label3"), with = FALSE]))
+  data.table(dataset = name, rows = nrow(d),
+             rows_with_NA_or_Inf = sum(has_bad), inf_values = n_inf,
+             out_of_scope_label_rows = sum(is.na(d$label3)),
+             exact_duplicate_flows = dups,
+             feature_vectors_with_conflicting_labels = sum(g$nlab > 1))
+}
+audit_tbl <- rbind(audit_one(raw17, "CIC-IDS2017"), audit_one(raw18, "CSE-CIC-IDS2018"))
+kable(audit_tbl, format.args = list(big.mark = ","))
+```
+
+## 4.1 Labelling repairs for CIC-IDS2017 (partial, after Engelen et al. 2021)
+
+Engelen et al. documented mislabelled flows in CIC-IDS2017. Their full repair (including TCP-termination artefacts and
+re-derived labels) is more involved than what is implemented here. This notebook applies a **conservative, auditable subset**
+using the known testbed topology (attacker 172.16.0.1, victim 192.168.10.50). IPs are used only for cleaning, never as predictors.
+
+1. An attack-labelled flow that is not attacker -> victim on the attacked service port (21 / 22 / 80) is dropped as inconsistent.
+2. A benign-labelled flow that matches attacker -> victim on that port *inside the time window of the corresponding attack* is dropped as ambiguous (probably an unlabelled attack flow).
+
+```{r engelen}
+attacker <- "172.16.0.1"; victim <- "192.168.10.50"
+port_of <- function(labn) fcase(labn == "ftp patator", 21, labn == "ssh patator", 22,
+                                grepl("^web attack", labn), 80, default = NA_real_)
+r <- copy(raw17)
+r[, atk_port := port_of(labn)]
+win <- r[!is.na(atk_port), .(t0 = min(Timestamp), t1 = max(Timestamp), port = first(atk_port)),
+         by = .(day, family = fifelse(grepl("^web", labn), "web", labn))]
+r[, `:=`(rule_match = Source.IP == attacker & Destination.IP == victim)]
+r[, bad_attack := !is.na(atk_port) & !(rule_match & Destination.Port == atk_port)]
+r[, ambiguous_benign := FALSE]
+for (i in seq_len(nrow(win))) {
+  w <- win[i]
+  r[label3 == "benign" & day == w$day & rule_match & Destination.Port == w$port &
+      Timestamp >= w$t0 & Timestamp <= w$t1, ambiguous_benign := TRUE]
+}
+cat("Attack-labelled flows violating topology/port rule:", sum(r$bad_attack), "\n")
+cat("Benign flows matching an attack's pattern and time window:", sum(r$ambiguous_benign), "\n")
+repair_tbl <- r[, .(flows = .N, bad_attack = sum(bad_attack), ambiguous_benign = sum(ambiguous_benign)), by = .(day, labn)]
+kable(repair_tbl, format.args = list(big.mark = ","))
+```
+
+# 5. Two pipelines on the same data
+
+* **Naive baseline.** Only NA/Inf rows removed. Duplicates kept, labels unrepaired, all columns used (including IDs coded as integers, Source/Destination Port, numeric Timestamp), stratified **random** split.
+* **Leakage-aware.** Labels repaired (4.1), exact duplicates removed, leaked columns dropped, only cross-dataset features, **time-ordered** split with gaps.
+
+The models, tuning grids and metrics are identical; the leakage filter and the split are the only differences.
+
+```{r pipelines-data}
+finite_rows <- function(d, cols) {
+  X <- as.matrix(d[, ..cols]); complete.cases(X) & rowSums(!is.finite(X)) == 0
+}
+
+# ---- naive dataset (2017): NA/Inf removal only
+naive_cols_extra <- c("flow_id_code", "src_ip_code", "dst_ip_code", "ts_num", "Source.Port", "Destination.Port")
+dt_naive <- copy(raw17)[!is.na(label3)]
+dt_naive[, `:=`(flow_id_code = as.integer(factor(Flow.ID)), src_ip_code = as.integer(factor(Source.IP)),
+                dst_ip_code = as.integer(factor(Destination.IP)), ts_num = as.numeric(Timestamp))]
+feats_naive <- c(feats_base, naive_cols_extra)
+dt_naive <- dt_naive[finite_rows(dt_naive, feats_naive)]
+dt_naive[, grp := labn]
+
+# ---- leakage-aware dataset (2017): repairs + de-duplication
+dt_la <- r[!is.na(label3) & !bad_attack & !ambiguous_benign]
+dt_la <- dt_la[finite_rows(dt_la, feats_base)]
+setorder(dt_la, Timestamp)
+dt_la <- unique(dt_la, by = c(feats_base, "label3"))        # keeps the earliest occurrence
+dt_la[, grp := paste(day, labn)]
+feats_la <- feats_base
+
+# ---- external test set (2018): same cleaning, never used for fitting or tuning
+dt18 <- raw18[!is.na(label3)]
+dt18 <- dt18[finite_rows(dt18, feats_base)]
+dt18 <- unique(dt18, by = c(feats_base, "label3"))
+
+summ <- rbind(
+  naive_2017 = dt_naive[, .N, by = label3][, dataset := "naive 2017"],
+  aware_2017 = dt_la[, .N, by = label3][, dataset := "leakage-aware 2017"],
+  ext_2018   = dt18[, .N, by = label3][, dataset := "2018 (external)"])
+kable(dcast(summ, dataset ~ label3, value.var = "N"), format.args = list(big.mark = ","))
+```
+
+## 5.1 Splits
+
+*Leakage-aware:* within each capture day and traffic type (benign or a given attack), flows are ordered by time; the first 55% train,
+5% gap, 12% validation, 3% gap, and the last 25% test. A single chronological cut of a whole day would put whole attack types
+(for example SQL injection, which runs last on Thursday) only in the test set, so ordering is applied per traffic type.
+Training flows therefore always precede validation and test flows of the same type.
+
+*Naive:* a stratified random 63/12/25 split.
+
+```{r splits}
+assign_time <- function(dt) {
+  d <- copy(dt); setorder(d, grp, Timestamp)
+  d[, r := (seq_len(.N) - 1) / .N, by = grp]
+  d[, part := fcase(r < .55, "train", r < .60, "gap", r < .72, "val", r < .75, "gap", default = "test")]
+  d[part != "gap"]
+}
+assign_random <- function(dt, seed) {
+  d <- copy(dt); set.seed(seed)
+  d[, r := (rank(runif(.N), ties.method = "first") - 1) / .N, by = grp]
+  d[, part := fcase(r < .63, "train", r < .75, "val", default = "test")]
+  d
+}
+dt_la_split <- assign_time(dt_la)
+kable(dcast(dt_la_split[, .N, by = .(part, label3)], part ~ label3, value.var = "N", fill = 0),
+      caption = "Leakage-aware split: flows per part and class", format.args = list(big.mark = ","))
+```
+
+# 6. Metrics and models
+
+Accuracy would mislead because attacks are rare, so the report uses **macro-F1** (3 classes), **PR-AUC** (attack vs benign, score = 1 - P(benign))
+and **recall at 1% false-positive rate**. Per-class F1 and recall are kept so weak performance on rare attacks is visible.
+
+```{r metrics}
+f1_class <- function(truth, pred, k) {
+  tp <- sum(truth == k & pred == k); fp <- sum(truth != k & pred == k); fn <- sum(truth == k & pred != k)
+  if (2 * tp + fp + fn == 0) NA_real_ else 2 * tp / (2 * tp + fp + fn)
+}
+recall_class <- function(truth, pred, k) { s <- sum(truth == k); if (s == 0) NA_real_ else sum(truth == k & pred == k) / s }
+macro_f1 <- function(truth, pred) mean(vapply(classes, function(k) f1_class(truth, pred, k), numeric(1)), na.rm = TRUE)
+pr_auc <- function(y, s) {                       # average precision
+  if (sum(y) == 0) return(NA_real_)
+  o <- order(s, decreasing = TRUE); y <- y[o]
+  prec <- cumsum(y) / seq_along(y); sum(prec[y == 1]) / sum(y)
+}
+recall_at_fpr <- function(y, s, fpr = 0.01) {
+  if (sum(y) == 0 || sum(y == 0) == 0) return(NA_real_)
+  thr <- quantile(s[y == 0], 1 - fpr, type = 1, names = FALSE)
+  mean(s[y == 1] > thr)
+}
+eval_probs <- function(truth, P) {
+  pred <- classes[max.col(P, ties.method = "first")]
+  y <- as.integer(truth != "benign"); s <- 1 - P[, "benign"]
+  list(overall = data.table(macro_f1 = macro_f1(truth, pred), pr_auc = pr_auc(y, s),
+                            recall_fpr1 = recall_at_fpr(y, s, 0.01)),
+       perclass = data.table(class = classes,
+                             f1 = vapply(classes, function(k) f1_class(truth, pred, k), numeric(1)),
+                             recall = vapply(classes, function(k) recall_class(truth, pred, k), numeric(1)),
+                             support = vapply(classes, function(k) sum(truth == k), numeric(1))))
+}
+```
+
+```{r models}
+slog <- function(x) sign(x) * log1p(abs(x))
+make_scaler <- function(X) {
+  Z <- slog(X); mu <- colMeans(Z); s <- apply(Z, 2, sd); s[is.na(s) | s == 0] <- 1
+  function(X) sweep(sweep(slog(X), 2, mu), 2, s, "/")
+}
+align_probs <- function(p) {
+  out <- matrix(0, nrow(p), length(classes), dimnames = list(NULL, classes))
+  cn <- intersect(colnames(p), classes); out[, cn] <- p[, cn, drop = FALSE]; out
+}
+cap_benign <- function(d, cap, seed) {            # resampling happens ONLY inside the training data
+  set.seed(seed); b <- which(d$label3 == "benign")
+  if (length(b) > cap) d <- d[-b[sample.int(length(b), length(b) - cap)]]
+  d
+}
+grid_for <- function(model, p) switch(model,
+  rf    = data.frame(mtry = unique(c(max(1, floor(sqrt(p))), max(1, floor(p / 3))))),
+  xgb   = expand.grid(max_depth = c(4, 8), eta = c(0.1, 0.3)),
+  mlp   = expand.grid(size = c(8, 16), decay = 1e-3),
+  logit = data.frame(lambda = 1e-4))
+
+fit_one <- function(model, X, y, par, seed, cfg, scaler = NULL) {
+  set.seed(seed)
+  if (model == "rf") {
+    m <- ranger::ranger(dependent.variable.name = "y", data = data.frame(X, y = y), probability = TRUE,
+                        num.trees = cfg$ntree, mtry = par$mtry, seed = seed, num.threads = cfg$nthread)
+    return(function(Xn) align_probs(predict(m, data = as.data.frame(Xn), num.threads = cfg$nthread)$predictions))
+  }
+  if (model == "xgb") {
+    m <- xgboost::xgb.train(
+      params = list(objective = "multi:softprob", num_class = 3, max_depth = par$max_depth, eta = par$eta,
+                    tree_method = "hist", nthread = cfg$nthread, seed = seed),
+      data = xgboost::xgb.DMatrix(X, label = as.integer(y) - 1L), nrounds = cfg$nrounds, verbose = 0)
+    return(function(Xn) {
+      p <- predict(m, xgboost::xgb.DMatrix(Xn)); if (!is.matrix(p)) p <- matrix(p, ncol = 3, byrow = TRUE)
+      colnames(p) <- classes; p })
+  }
+  if (model == "mlp") {
+    Z <- scaler(X)
+    m <- nnet::nnet(Z, nnet::class.ind(y), size = par$size, decay = par$decay, softmax = TRUE,
+                    maxit = cfg$maxit, MaxNWts = 1e7, trace = FALSE)
+    return(function(Xn) align_probs(predict(m, scaler(Xn), type = "raw")))
+  }
+  if (model == "logit") {
+    m <- glmnet::glmnet(scaler(X), y, family = "multinomial", alpha = 0, lambda = par$lambda)
+    return(function(Xn) align_probs(predict(m, scaler(Xn), type = "response", s = par$lambda)[, , 1]))
+  }
+}
+
+tune_fit <- function(model, tr, va, cols, seed, cfg) {
+  trc <- cap_benign(tr, cfg$cap, seed)
+  cols <- cols[vapply(cols, function(f) sd(trc[[f]]) > 0, logical(1))]       # drop zero-variance columns
+  Xtr <- as.matrix(trc[, ..cols]); ytr <- factor(trc$label3, levels = classes)
+  sc <- if (model %in% c("mlp", "logit")) make_scaler(Xtr) else NULL
+  g <- grid_for(model, length(cols)); best <- g[1, , drop = FALSE]
+  if (nrow(g) > 1) {                                                          # time-ordered validation (or random for naive)
+    Xva <- as.matrix(va[, ..cols])
+    sc_val <- vapply(seq_len(nrow(g)), function(i) {
+      f <- fit_one(model, Xtr, ytr, g[i, , drop = FALSE], seed, cfg, sc)
+      macro_f1(va$label3, classes[max.col(f(Xva), ties.method = "first")])
+    }, numeric(1))
+    best <- g[which.max(sc_val), , drop = FALSE]
+  }
+  allc <- cap_benign(rbind(tr, va), cfg$cap, seed)                            # refit on train + validation
+  f <- fit_one(model, as.matrix(allc[, ..cols]), factor(allc$label3, levels = classes), best, seed, cfg, sc)
+  list(predict = function(d) f(as.matrix(d[, ..cols])), cols = cols, params = best)
+}
+```
+
+```{r runner}
+run_pipeline <- function(dt, cols, seed, cfg, ext = NULL, keep = FALSE) {
+  tr <- dt[part == "train"]; va <- dt[part == "val"]; te <- dt[part == "test"]
+  ov <- list(); pc <- list(); kept <- list()
+   for (m in models_all) {  
+    fit <- tune_fit(m, tr, va, cols, seed, cfg)
+    sets <- list(in_dataset = te); if (!is.null(ext)) sets$external_2018 <- ext
+    for (s in names(sets)) {
+      ev <- eval_probs(sets[[s]]$label3, fit$predict(sets[[s]]))
+      ov[[paste(m, s)]] <- cbind(model = m, eval_set = s, ev$overall)
+      pc[[paste(m, s)]] <- cbind(model = m, eval_set = s, ev$perclass)
+    }
+    if (keep && m == "rf") kept$rf <- fit
+  }
+  list(overall = rbindlist(ov), perclass = rbindlist(pc), models = kept)
+}
+```
+# 7. Run both pipelines over repeated seeds (Objectives 2-3)
+
+Time-ordered splits are deterministic, so seeds vary the model initialisation, the benign down-sampling inside training data
+and (for the naive pipeline) the random split. This gives the repeated runs required by the Friedman and Wilcoxon tests.
+Set the number of runs with `n_seeds` and the benign cap with `benign_train_cap`; use `quick: true` for a smoke test.
+
+```{r main-run}
+res_o <- list(); res_c <- list(); kept_rf <- NULL
+for (s in seq_len(cfg$n_seeds)) {
+  message("seed ", s, ": leakage-aware")
+  la <- run_pipeline(dt_la_split, feats_la, s, cfg, ext = dt18, keep = (s == 1))
+  message("seed ", s, ": naive")
+  nv <- run_pipeline(assign_random(dt_naive, s), feats_naive, s, cfg)
+  res_o[[length(res_o) + 1]] <- rbind(cbind(seed = s, pipeline = "leakage_aware", la$overall),
+                                      cbind(seed = s, pipeline = "naive", nv$overall))
+  res_c[[length(res_c) + 1]] <- rbind(cbind(seed = s, pipeline = "leakage_aware", la$perclass),
+                                      cbind(seed = s, pipeline = "naive", nv$perclass))
+  if (s == 1) kept_rf <- la$models$rf
+}
+
+res <- rbindlist(res_o); perclass <- rbindlist(res_c)
+saveRDS(list(res = res, perclass = perclass), "results_ids_capstone.rds")
+```
+```{r ablation}
+abl <- NULL
+if (params$run_dport_ablation) {
+  a <- run_pipeline(dt_la_split, c(feats_la, ablation_col), 1, cfg, ext = dt18)
+  abl <- rbind(cbind(variant = "with Destination.Port", a$overall),
+               cbind(variant = "without (main)",
+                     res[seed == 1 & pipeline == "leakage_aware",
+                         .(model, eval_set, macro_f1, pr_auc, recall_fpr1)]))
+}
+```
+
+## 8.1 Per-class results (rare attacks must not be hidden)
+
+```{r perclass}
+pc_tbl <- perclass[, .(f1 = mean(f1, na.rm = TRUE), recall = mean(recall, na.rm = TRUE), support = mean(support)),
+                   by = .(pipeline, eval_set, model, class)]
+kable(pc_tbl[class != "benign"][order(pipeline, eval_set, class, model)], digits = 4,
+      caption = "Per-class F1 and recall for the attack classes (mean over seeds; support = test flows)")
+```
+
+## 8.2 Destination Port ablation (seed 1, leakage-aware)
+
+```{r ablation-table}
+if (!is.null(abl)) kable(abl[order(eval_set, model, variant)], digits = 4) else cat("Ablation disabled.")
+```
+
+# 9. Hypothesis tests
+
+All three tests treat repeated runs as replicates. Runs share the same underlying flows, so they are **not fully independent**;
+the p-values are descriptive evidence of consistency across seeds and models, not population-level inference.
+
+## H1 (RQ1): do the three models differ? (leakage-aware, in-dataset)
+
+```{r h1}
+w <- dcast(res[pipeline == "leakage_aware" & eval_set == "in_dataset" & model %in% models_cmp],
+           seed ~ model, value.var = "macro_f1")
+M <- as.matrix(w[, ..models_cmp])
+print(colMeans(M))
+fr <- friedman.test(M); print(fr)
+if (fr$p.value < 0.05) {
+  if (have_pmcmr) print(PMCMRplus::frdAllPairsNemenyiTest(M)) else
+    message("Install PMCMRplus for the Nemenyi post-hoc test.")
+}
+```
+
+## H2 (RQ2): does the naive pipeline score higher?
+
+```{r h2}
+p2 <- dcast(res[eval_set == "in_dataset" & model %in% models_cmp], seed + model ~ pipeline, value.var = "macro_f1")
+cat("Mean macro-F1  naive:", round(mean(p2$naive), 4), " leakage-aware:", round(mean(p2$leakage_aware), 4),
+    " mean drop:", round(mean(p2$naive - p2$leakage_aware), 4), "\n")
+print(wilcox.test(p2$naive, p2$leakage_aware, paired = TRUE, alternative = "greater", exact = FALSE))
+```
+
+## H3 (RQ3): does performance fall on CSE-CIC-IDS2018?
+
+```{r h3}
+p3 <- dcast(res[pipeline == "leakage_aware" & model %in% models_cmp], seed + model ~ eval_set, value.var = "macro_f1")
+cat("Mean macro-F1  in-dataset:", round(mean(p3$in_dataset), 4), " external 2018:", round(mean(p3$external_2018), 4),
+    " mean drop:", round(mean(p3$in_dataset - p3$external_2018), 4), "\n")
+print(wilcox.test(p3$in_dataset, p3$external_2018, paired = TRUE, alternative = "greater", exact = FALSE))
+```
+
+Note that class mix and attack tooling differ between the two testbeds, so part of any drop is dataset shift rather than overfitting; PR-AUC and recall@FPR in Section 8 should be read alongside macro-F1.
+
+# 10. Feature importance and cross-dataset overlap (Objective 5)
+
+Permutation importance (drop in macro-F1 when a feature is shuffled) for the leakage-aware Random Forest from seed 1,
+computed on a sample of each test set that keeps all attack flows up to a cap. The 2018 data are used only for scoring.
+
+```{r importance}
+samp <- function(x, n) if (length(x) <= n) x else x[sample.int(length(x), n)]
+perm_importance <- function(fit, d, reps = 3, seed = 1, n_att = 10000, n_ben = 20000) {
+  set.seed(seed)
+  idx <- c(samp(which(d$label3 != "benign"), n_att), samp(which(d$label3 == "benign"), n_ben))
+  s <- d[idx]; base <- macro_f1(s$label3, classes[max.col(fit$predict(s), ties.method = "first")])
+  imp <- vapply(fit$cols, function(f) {
+    orig <- s[[f]]
+    drops <- vapply(seq_len(reps), function(i) {
+      set(s, j = f, value = sample(orig))
+      sc <- macro_f1(s$label3, classes[max.col(fit$predict(s), ties.method = "first")])
+      base - sc }, numeric(1))
+    set(s, j = f, value = orig); mean(drops)
+  }, numeric(1))
+  data.table(feature = fit$cols, importance = imp)
+}
+te17 <- dt_la_split[part == "test"]
+imp17 <- perm_importance(kept_rf, te17)
+imp18 <- perm_importance(kept_rf, dt18)
+imp <- merge(imp17, imp18, by = "feature", suffixes = c("_2017", "_2018"))
+imp[, `:=`(rank17 = rank(-importance_2017, ties.method = "average"),
+           rank18 = rank(-importance_2018, ties.method = "average"))]
+top17 <- imp[order(rank17)][1:10, feature]; top18 <- imp[order(rank18)][1:10, feature]
+kable(imp[order(rank17)][1:15, .(feature, importance_2017 = round(importance_2017, 4),
+                                  importance_2018 = round(importance_2018, 4), rank17, rank18)],
+      caption = "Top 15 features by 2017 permutation importance")
+```
+
+```{r overlap}
+N <- nrow(imp); k <- length(intersect(top17, top18))
+p_hyper <- phyper(k - 1, 10, N - 10, 10, lower.tail = FALSE)         # P(overlap >= k) under random draws
+R <- cbind(imp$rank17, imp$rank18); m <- 2; Rj <- rowSums(R)
+S <- sum((Rj - mean(Rj))^2); W <- 12 * S / (m^2 * (N^3 - N))
+p_kw <- pchisq(m * (N - 1) * W, df = N - 1, lower.tail = FALSE)
+cat("Top-10 overlap:", k, "of 10 (features considered:", N, ")\n")
+cat("Hypergeometric P(overlap >=", k, ") =", signif(p_hyper, 3), "\n")
+cat("Kendall's W =", round(W, 3), " chi-square p =", signif(p_kw, 3),
+    " Spearman rho =", round(cor(imp$rank17, imp$rank18, method = "spearman"), 3), "\n")
+cat("Shared top-10 features:", paste(intersect(top17, top18), collapse = ", "), "\n")
+
+long <- rbind(imp[order(rank17)][1:10, .(feature, importance = importance_2017, dataset = "CIC-IDS2017")],
+              imp[order(rank18)][1:10, .(feature, importance = importance_2018, dataset = "CSE-CIC-IDS2018")])
+ggplot(long, aes(reorder(feature, importance), importance, fill = dataset)) +
+  geom_col() + coord_flip() + facet_wrap(~dataset, scales = "free") +
+  labs(x = NULL, y = "Drop in macro-F1 when permuted", title = "Top-10 features by permutation importance") +
+  theme_minimal() + theme(legend.position = "none")
+```
+
+# 11. Summary of findings
+
+```{r summary}
+cat(sprintf("RQ1: Friedman p = %.3g; best in-dataset model (leakage-aware): %s (macro-F1 %.4f).\n",
+            fr$p.value, names(which.max(colMeans(M))), max(colMeans(M))))
+cat(sprintf("RQ2: naive minus leakage-aware macro-F1 = %.4f on average (Wilcoxon one-sided p = %.3g).\n",
+            mean(p2$naive - p2$leakage_aware),
+            wilcox.test(p2$naive, p2$leakage_aware, paired = TRUE, alternative = "greater", exact = FALSE)$p.value))
+cat(sprintf("RQ3: in-dataset minus 2018 macro-F1 = %.4f on average (Wilcoxon one-sided p = %.3g); top-10 feature overlap %d/10 (hypergeometric p = %.3g).\n",
+            mean(p3$in_dataset - p3$external_2018),
+            wilcox.test(p3$in_dataset, p3$external_2018, paired = TRUE, alternative = "greater", exact = FALSE)$p.value,
+            k, p_hyper))
+```
+
+**Limitations to the report**
+
+* The label repair in 4.1 is a conservative subset of Engelen et al. (2021), not their full procedure.
+* SQL injection has very few flows in CIC-IDS2017, so its per-class estimates are noisy; the web-attack class is reported collapsed (as specified) and per-class tables should be read with the support column.
+* Benign flows are down-sampled **inside the training data only** to keep fitting tractable; all test sets keep their natural class balance.
+* Seeds are replicates over the same flows, so H1-H3 p-values are not independent-sample inference.
+* The naive pipeline cannot be scored on CSE-CIC-IDS2018 because it uses identifiers and ports that the processed 2018 files do not contain.
+* Both testbeds are simulated; report results as benchmark evidence, not deployment performance (Ethics note, concept note section 11).
+
+# 12. Reproducibility
+
+```{r session}
+sessionInfo()
+```
